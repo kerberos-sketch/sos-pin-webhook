@@ -1,52 +1,87 @@
-from flask import Flask, request
+from flask import Flask, request, jsonify
 import random
 import os
-import psycopg2  # For PostgreSQL
+import psycopg2
+from psycopg2 import OperationalError
 
 app = Flask(__name__)
 
-# Get DB connection from env var (Render provides DATABASE_URL)
+# Get database URL from environment variable (set by Render)
+DATABASE_URL = os.environ.get('DATABASE_URL')
+SECRET_KEY = os.environ.get('SECRET_KEY')
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable not set")
+if not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY environment variable not set")
+
 def get_db_connection():
-    conn = psycopg2.connect(os.environ['DATABASE_URL'])
-    return conn
+    """Create a new database connection"""
+    try:
+        return psycopg2.connect(DATABASE_URL)
+    except OperationalError as e:
+        app.logger.error(f"Database connection failed: {e}")
+        raise
 
-def load_pin():
+def init_db():
+    """Create the pins table if it doesn't exist"""
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("CREATE TABLE IF NOT EXISTS pin_table (id SERIAL PRIMARY KEY, current_pin VARCHAR(4));")
-    cur.execute("SELECT current_pin FROM pin_table LIMIT 1;")
-    row = cur.fetchone()
-    if row:
-        return row[0]
-    return None
-
-def save_pin(pin):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM pin_table;")  # Clear old
-    cur.execute("INSERT INTO pin_table (current_pin) VALUES (%s);", (pin,))
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS pins (
+            id SERIAL PRIMARY KEY,
+            current_pin VARCHAR(4) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
     conn.commit()
     cur.close()
     conn.close()
 
-SECRET_KEY = os.environ.get('SECRET_KEY', '5b9ZXkHjYJYXO7O4lLvVm70D8w_kn9Uv2rrtEMn3oTc')  # Set in Render env vars
+# Run table creation once when app starts
+init_db()
+
+def load_pin():
+    """Get the most recent PIN from the database"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT current_pin FROM pins ORDER BY id DESC LIMIT 1;")
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row[0] if row else None
+
+def save_pin(pin):
+    """Save a new PIN (overwrites old one)"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO pins (current_pin) VALUES (%s);", (pin,))
+    conn.commit()
+    cur.close()
+    conn.close()
 
 @app.route('/current', methods=['GET'])
 def get_current():
     key = request.args.get('key')
     if key != SECRET_KEY:
-        return 'Unauthorized', 401
+        return jsonify({'error': 'Unauthorized'}), 401
+    
     current = load_pin()
-    return current if current else 'No PIN set'
+    if current:
+        return current, 200
+    return 'No PIN set', 200
 
 @app.route('/generate', methods=['GET'])
 def generate():
     key = request.args.get('key')
     if key != SECRET_KEY:
-        return 'Unauthorized', 401
-    new_pin = '{:04d}'.format(random.randint(0, 9999))
+        return jsonify({'error': 'Unauthorized'}), 401
+    
+    new_pin = f"{random.randint(0, 9999):04d}"
     save_pin(new_pin)
-    return new_pin
+    return new_pin, 200
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+    # For local development only - Render uses Gunicorn
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=False)
